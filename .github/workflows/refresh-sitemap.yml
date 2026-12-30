@@ -1,0 +1,79 @@
+name: Refresh BENSCENTS sitemap
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh-sitemap.yml']
+permissions:
+  contents: write
+  pages: write
+concurrency: benscents-sitemap
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate XML from the public site navigation
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          from urllib.parse import quote, unquote
+          from urllib.request import Request, urlopen
+          import xml.etree.ElementTree as ET
+
+          base = 'https://www.benscents.com'
+          ns = 'http://www.sitemaps.org/schemas/sitemap/0.9'
+          def fetch(url):
+              req = Request(url, headers={'Accept':'text/html'})
+              with urlopen(req, timeout=30) as page:
+                  if page.status != 200 or page.url != url or page.headers.get_content_type() != 'text/html':
+                      raise ValueError('Unexpected response for ' + url)
+                  if 'noindex' in page.headers.get('X-Robots-Tag','').lower():
+                      raise ValueError('Excluded URL ' + url)
+                  return page.read().decode('utf-8')
+
+          html = fetch(base + '/')
+          menus = ''.join(re.findall(r'<nav\b[^>]*>(.*?)</nav>', html, re.S))
+          urls = {base + '/'}
+          for href in re.findall(r'<a\b[^>]*?\bhref="(/[^"]*)"', menus):
+              path = unquote(href).rstrip('/')
+              if path in ('','/home'):
+                  continue
+              if not re.fullmatch(r'/[\w-]+(?:/[\w-]+)*', path):
+                  raise ValueError('Unexpected link in navigation')
+              urls.add(base + quote(path))
+          file = Path('sitemap.xml')
+          old = {e.text for e in ET.parse(file).iter('{'+ns+'}loc')}
+          required = {base+p for p in ['/shop','/blog','/aromaversity','/shop/raw-materials','/contact-us']}
+          if not required <= urls or len(urls) < 300 or len(old - urls) > len(old)//10:
+              raise ValueError('Incomplete menu or large removal. Existing map preserved.')
+          for url in sorted(urls - old):
+              body = fetch(url)
+              if re.search(r'<meta\b[^>]*noindex', body, re.I) or '</body>' not in body:
+                  raise ValueError('New page requires review: ' + url)
+          root = ET.Element('urlset', xmlns=ns)
+          for url in sorted(urls):
+              ET.SubElement(ET.SubElement(root,'url'),'loc').text = url
+          ET.indent(root)
+          xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding='unicode') + '\n'
+          assert len(ET.fromstring(xml)) == len(urls)
+          file.write_text(xml, encoding='utf-8')
+          print(len(urls), 'URLs. Added', len(urls-old), 'Removed', len(old-urls))
+          PY
+      - name: Publish only if the sitemap changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git diff --quiet -- sitemap.xml; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- sitemap.xml
+            git commit -m 'Refresh BENSCENTS public sitemap'
+            git push origin HEAD:main
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+          fi
